@@ -489,6 +489,20 @@ class SessionEndpointConfig:
       ``message_queued`` event onto the workstream's listener queue
       via ``ui._enqueue``. Both kinds wire ``True`` since both UIs
       have a listener queue.
+    - ``send_rehydrates``: when ``True``, the lifted ``send`` body
+      lazy-rehydrates a persisted-but-unloaded workstream through
+      ``mgr.open_with_outcome`` on an ``mgr.get`` miss (via
+      :func:`_open_or_refusal`, the detail handler's own miss-arm) and
+      serves the send, instead of answering the 404 — so a coordinator
+      lost from memory by idle eviction or a console restart keeps
+      accepting sends while its row, transcript and config are intact
+      (OTI-6492). Two deliberate restrictions: only the coordinator
+      kind opts in (interactive/node sends keep the 404), and a row
+      whose persisted ``state`` is ``closed`` keeps the 404 — a
+      deliberately-closed session must not be resurrected by a send.
+      The sibling verbs (cancel/approve/command/rewind/retry/dequeue)
+      share the same miss-then-404 shape and deliberately do NOT
+      rehydrate yet.
     """
 
     permission_gate: PermissionGate | None
@@ -565,6 +579,17 @@ class SessionEndpointConfig:
     # may set this; interactive wires ``True``. Coord has no fork and wires
     # ``False``, so its creates ignore ``resume_ws`` (#1359).
     create_supports_resume: bool = False
+    # When ``True``, the lifted ``send`` body rehydrates a persisted but
+    # unloaded workstream on an ``mgr.get`` miss (via
+    # :func:`_open_or_refusal`) and dispatches the send, instead of 404s.
+    # Coordinator wires ``True`` (OTI-6492: a console restart or idle
+    # eviction empties the in-memory coordinator registry while the row,
+    # transcript and config stay intact — the detail/open verbs already
+    # rehydrate, send didn't). Interactive keeps the default ``False``:
+    # node sends 404 on a miss as before. A persisted ``state == "closed"``
+    # row keeps the 404 even when the flag is set (no resurrection by
+    # send).
+    send_rehydrates: bool = False
     # When ``True`` the shared create handler applies the ``server.require_project``
     # gate (refuse a projectless create). Declarative per-mount capability —
     # both current kinds wire ``True`` (interactive on the node mount,
@@ -6061,7 +6086,34 @@ def make_send_handler(cfg: SessionEndpointConfig) -> Handler:
                 return err_tenant
 
         ws = mgr.get(ws_id)
-        if ws is None:
+        if ws is None and cfg.send_rehydrates:
+            # A persisted-but-unloaded workstream (idle eviction, console
+            # restart): rehydrate through the same path the detail/open
+            # verbs use — kind check, tombstone check, node affinity,
+            # capacity admission, lease handling and (for coordinators)
+            # ``emit_rehydrated`` all live in ``open_with_outcome``.
+            # A ``state == "closed"`` row keeps the 404: ``open_with_outcome``
+            # deliberately resurrects closed rows (the Saved Workstreams
+            # restore path), but a send must never bring a deliberately-
+            # closed session back live. Peek the row first — off the event
+            # loop; on a failed read stay conservative and 404, matching
+            # the storage-fallback-deny half of the tenant gate.
+            try:
+                state = await asyncio.to_thread(mgr.stored_workstream_state, ws_id)
+            except Exception:
+                log.warning("ws.send.closed_check_failed ws=%s", ws_id[:8], exc_info=True)
+                state = None
+            closed = state == "closed"
+            if not closed:
+                opened = await _open_or_refusal(mgr, ws_id, cfg, "detail")
+                if isinstance(opened, JSONResponse):
+                    # lease 409 / capacity 429 / misconfig 503 /
+                    # correlation-id'd 500 — the same mapping detail uses.
+                    return opened
+                ws, _loaded_now = opened
+            if ws is None:
+                return JSONResponse({"error": cfg.not_found_label}, status_code=404)
+        elif ws is None:
             return JSONResponse({"error": cfg.not_found_label}, status_code=404)
         ui = ws.ui
         if ui is None:

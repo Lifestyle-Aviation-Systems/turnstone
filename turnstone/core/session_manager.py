@@ -1273,6 +1273,18 @@ class SessionManager:
         """Rehydrate a persisted workstream on demand (see :meth:`open_with_outcome`)."""
         return self.open_with_outcome(ws_id)[0]
 
+    def stored_workstream_state(self, ws_id: str) -> str | None:
+        """The persisted ``state`` of ``ws_id`` (``None`` when no row exists).
+
+        A narrow read-only peek at the row so callers can distinguish a
+        deliberately-``closed`` session from a merely-unloaded one before
+        attempting :meth:`open_with_outcome` — which resurrects ``closed``
+        rows on purpose (the Saved Workstreams restore path). Raises on a
+        storage failure; callers decide how conservative to be.
+        """
+        row = self._storage.get_workstream(ws_id)
+        return None if row is None else row.get("state")
+
     def open_with_outcome(
         self,
         ws_id: str,

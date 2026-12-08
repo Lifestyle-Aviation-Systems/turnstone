@@ -18313,6 +18313,13 @@ def create_app(
         tenant_check=_coordinator_tenant_check,
         not_found_label="coordinator not found",
         audit_action_prefix="coordinator",
+        # A coordinator lost from memory (idle eviction, console restart)
+        # keeps accepting sends: the lifted send body rehydrates it from
+        # storage the way detail/open already do, instead of 404ing
+        # "coordinator not found" while the row is intact (OTI-6492).
+        # ``closed`` rows still 404 — send must not resurrect a
+        # deliberately-closed coordinator.
+        send_rehydrates=True,
         supports_attachments=True,
         attachment_owner_resolver=_coord_attachment_owner,
         attachment_helpers=coord_attachment_helpers,
