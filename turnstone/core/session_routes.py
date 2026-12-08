@@ -489,6 +489,25 @@ class SessionEndpointConfig:
       ``message_queued`` event onto the workstream's listener queue
       via ``ui._enqueue``. Both kinds wire ``True`` since both UIs
       have a listener queue.
+    - ``send_rehydrates``: when ``True``, the lifted ``send`` body
+      lazy-rehydrates a persisted-but-unloaded workstream through
+      ``mgr.open_with_outcome`` on an ``mgr.get`` miss (via
+      :func:`_open_or_refusal`, the detail handler's own miss-arm) and
+      serves the send, instead of answering the 404 — so a coordinator
+      lost from memory by idle eviction or a console restart keeps
+      accepting sends while its row, transcript and config are intact
+      (OTI-6492). Two deliberate restrictions: only the coordinator
+      kind opts in (interactive/node sends keep the 404), and a row
+      whose persisted ``state`` is ``closed`` keeps the 404 — a
+      deliberately-closed session must not be resurrected by a send.
+      The closed refusal rides the open itself
+      (``open_with_outcome(..., resurrect_closed=False)``), which checks
+      the row inside the per-id open/close lock instead of a handler-side
+      peek: a close racing the send cannot slip its state write between a
+      peek and the open (OTI-6495).
+      The sibling verbs (cancel/approve/command/rewind/retry/dequeue)
+      share the same miss-then-404 shape and deliberately do NOT
+      rehydrate yet.
     """
 
     permission_gate: PermissionGate | None
@@ -565,6 +584,17 @@ class SessionEndpointConfig:
     # may set this; interactive wires ``True``. Coord has no fork and wires
     # ``False``, so its creates ignore ``resume_ws`` (#1359).
     create_supports_resume: bool = False
+    # When ``True``, the lifted ``send`` body rehydrates a persisted but
+    # unloaded workstream on an ``mgr.get`` miss (via
+    # :func:`_open_or_refusal`) and dispatches the send, instead of 404s.
+    # Coordinator wires ``True`` (OTI-6492: a console restart or idle
+    # eviction empties the in-memory coordinator registry while the row,
+    # transcript and config stay intact — the detail/open verbs already
+    # rehydrate, send didn't). Interactive keeps the default ``False``:
+    # node sends 404 on a miss as before. A persisted ``state == "closed"``
+    # row keeps the 404 even when the flag is set (no resurrection by
+    # send).
+    send_rehydrates: bool = False
     # When ``True`` the shared create handler applies the ``server.require_project``
     # gate (refuse a projectless create). Declarative per-mount capability —
     # both current kinds wire ``True`` (interactive on the node mount,
@@ -2512,6 +2542,14 @@ _OPEN_FAILURE_WORDING: dict[str, tuple[str, str, str]] = {
         "ws.detail.rehydrate_failed correlation_id=%s ws_id=%s",
         "rehydrate",
     ),
+    # The send body's own rehydrate arm (``send_rehydrates`` configs):
+    # same mapping as detail, its own log events so a send-driven open
+    # failure is traceable to the send.
+    "send": (
+        "ws.send.factory_misconfig ws_id=%s exc=%r",
+        "ws.send.rehydrate_failed correlation_id=%s ws_id=%s",
+        "rehydrate",
+    ),
 }
 
 
@@ -2519,17 +2557,23 @@ async def _open_or_refusal(
     mgr: SessionManager,
     ws_id: str,
     cfg: SessionEndpointConfig,
-    caller: Literal["open", "detail"],
+    caller: Literal["open", "detail", "send"],
 ) -> tuple[Workstream | None, bool] | JSONResponse:
     """Open ``ws_id`` off the event loop, or return the response its failure maps to.
 
     Shared by the open and detail handlers (``caller`` picks their log events
-    and wording).
+    and wording) and the send body's ``send_rehydrates`` miss-arm. The
+    send arm additionally passes ``resurrect_closed=False``: the closed-row
+    refusal happens inside the manager's per-id open lock, so a close
+    racing the send cannot resurrect the row (the check-then-act window a
+    handler-side state peek left open, OTI-6495).
     """
     misconfig_log, failed_log, verb = _OPEN_FAILURE_WORDING[caller]
     try:
         # Off the event loop: opening builds a session, takes the owner lease
         # and can retire a stopped copy here.
+        if caller == "send":
+            return await asyncio.to_thread(mgr.open_with_outcome, ws_id, resurrect_closed=False)
         return await asyncio.to_thread(mgr.open_with_outcome, ws_id)
     except NodeAffinityError as exc:
         return JSONResponse(exc.as_dict(), status_code=exc.status_code)
@@ -6061,7 +6105,34 @@ def make_send_handler(cfg: SessionEndpointConfig) -> Handler:
                 return err_tenant
 
         ws = mgr.get(ws_id)
-        if ws is None:
+        if ws is None and cfg.send_rehydrates:
+            # A persisted-but-unloaded workstream (idle eviction, console
+            # restart): rehydrate through the same path the detail/open
+            # verbs use — kind check, tombstone check, node affinity,
+            # capacity admission, lease handling and (for coordinators)
+            # ``emit_rehydrated`` all live in ``open_with_outcome``.
+            # A ``state == "closed"`` row keeps the 404: ``open_with_outcome``
+            # deliberately resurrects closed rows (the Saved Workstreams
+            # restore path), but a send must never bring a deliberately-
+            # closed session back live — so the open here passes
+            # ``resurrect_closed=False``, which refuses a closed row
+            # INSIDE the per-id open/close lock the manager holds. The
+            # check and the open decision are one atomic step: a close
+            # persisting its state write while this send is in flight
+            # cannot slip between a handler-side peek and the open and
+            # resurrect the row (the TOCTOU a pre-peek left, OTI-6495).
+            # Failures map exactly as detail's: lease 409, capacity 429,
+            # misconfig 503, correlation-id'd 500.
+            opened = await _open_or_refusal(mgr, ws_id, cfg, "send")
+            if isinstance(opened, JSONResponse):
+                return opened
+            ws, _loaded_now = opened
+            if ws is None:
+                # Row missing / wrong kind / tombstoned / deliberately
+                # closed (or refused as closed under the lock): the plain
+                # 404, matching the surface's existence-masking.
+                return JSONResponse({"error": cfg.not_found_label}, status_code=404)
+        elif ws is None:
             return JSONResponse({"error": cfg.not_found_label}, status_code=404)
         ui = ws.ui
         if ui is None:
