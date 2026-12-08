@@ -1273,22 +1273,11 @@ class SessionManager:
         """Rehydrate a persisted workstream on demand (see :meth:`open_with_outcome`)."""
         return self.open_with_outcome(ws_id)[0]
 
-    def stored_workstream_state(self, ws_id: str) -> str | None:
-        """The persisted ``state`` of ``ws_id`` (``None`` when no row exists).
-
-        A narrow read-only peek at the row so callers can distinguish a
-        deliberately-``closed`` session from a merely-unloaded one before
-        attempting :meth:`open_with_outcome` — which resurrects ``closed``
-        rows on purpose (the Saved Workstreams restore path). Raises on a
-        storage failure; callers decide how conservative to be.
-        """
-        row = self._storage.get_workstream(ws_id)
-        return None if row is None else row.get("state")
-
     def open_with_outcome(
         self,
         ws_id: str,
         *,
+        resurrect_closed: bool = True,
         _incarnation_attempt: int = 0,
     ) -> tuple[Workstream | None, bool]:
         """Rehydrate a persisted workstream on demand: ``(workstream, loaded_now)``.
@@ -1298,14 +1287,20 @@ class SessionManager:
         work exactly once.
 
         Returns ``None`` when the row doesn't exist, doesn't match our
-        kind, or is tombstoned (``state='deleted'``). Turnstone is a
+        kind, is tombstoned (``state='deleted'``), or — with
+        ``resurrect_closed=False`` — is deliberately ``closed``. Turnstone is a
         trusted-team tool — ownership is metadata for audit/display,
         not an access boundary; HTTP handlers gate callers at the
         scope level, not the row level.
 
         Serializes concurrent opens of the same ws_id through a
         per-ws refcounted lock so two GETs don't each construct a
-        session and orphan a worker thread.
+        session and orphan a worker thread. The ``closed`` refusal is
+        made inside that same per-id lane (the one ``close`` also
+        holds), so a caller that must never resurrect a
+        deliberately-closed session cannot be beaten by a close racing
+        the open: whichever side takes the lock first, the reader of the
+        row state and the open decision see the same snapshot.
         """
         open_lock = self._acquire_open_lock(ws_id)
         try:
@@ -1336,11 +1331,19 @@ class SessionManager:
                 row = self._storage.ensure_workstream_incarnation_snapshot(ws_id)
                 if row is None or row.get("kind") != self.kind:
                     return None, False
-                # ``deleted`` is a tombstone — never resurrect. ``closed`` IS resurrectable; the
-                # Saved Workstreams landing makes restore an explicit user action, and
-                # ``_reserve_and_install`` still enforces a capped manager's max_active (evicting
-                # an idle peer or raising).
-                if row.get("state") in {"creating", "deleted"}:
+                # ``deleted`` is a tombstone — never resurrect. ``closed`` IS resurrectable
+                # by default; the Saved Workstreams landing makes restore an explicit user
+                # action, and ``_reserve_and_install`` still enforces a capped manager's
+                # max_active (evicting an idle peer or raising). Callers that must never
+                # resurrect a deliberately-closed session (the send path, OTI-6492) pass
+                # ``resurrect_closed=False``; the check sits here, inside the per-id open
+                # lane ``close`` also serializes on, so no close racing this open can
+                # resurrect the row — a check made handler-side and merely peeked before
+                # the open (the pre-fix shape) left a check-then-act window the persist
+                # window of close could slip through.
+                if row.get("state") in {"creating", "deleted"} or (
+                    not resurrect_closed and row.get("state") == "closed"
+                ):
                     return None, False
 
                 require_execution_node(row.get("required_node_id"), self._node_id)
@@ -1358,7 +1361,9 @@ class SessionManager:
                 lease = self._acquire_lease(ws_id, reservation_token)
                 if lease is None:
                     # The snapshotted incarnation was replaced or retired.
-                    return self._reopen_after_incarnation_race(ws_id, _incarnation_attempt, "lease")
+                    return self._reopen_after_incarnation_race(
+                        ws_id, _incarnation_attempt, "lease", resurrect_closed=resurrect_closed
+                    )
                 try:
                     ws, _evicted = self._reserve_and_install(
                         ws_id,
@@ -1551,10 +1556,19 @@ class SessionManager:
                 except BaseException:
                     self._retire_rehydrate_slot(ws)
                     raise
+                # The post-build witness re-check honours the same rule: a
+                # ``closed``-refusing open does not resurrect an incarnation
+                # that flipped to ``closed`` under it (a concurrent close of
+                # the row this open snapshotted — the same window the
+                # in-lane check above closes against the lock-holding side).
+                _closed_ok = (
+                    resurrect_closed or current_row is None or current_row.get("state") != "closed"
+                )
                 current_openable = (
                     current_row is not None
                     and current_row.get("kind") == self.kind
                     and current_row.get("state") not in {"creating", "deleted"}
+                    and _closed_ok
                 )
                 current_token = (
                     str(current_row.get("fork_reservation_token") or "")
@@ -1566,7 +1580,7 @@ class SessionManager:
                     if not current_openable:
                         return None, False
                     return self._reopen_after_incarnation_race(
-                        ws_id, _incarnation_attempt, "witness"
+                        ws_id, _incarnation_attempt, "witness", resurrect_closed=resurrect_closed
                     )
                 if not lease.held:
                     # The load found the lease gone (a refused fenced write
@@ -3414,7 +3428,7 @@ class SessionManager:
             )
 
     def _reopen_after_incarnation_race(
-        self, ws_id: str, attempt: int, phase: str
+        self, ws_id: str, attempt: int, phase: str, *, resurrect_closed: bool
     ) -> tuple[Workstream | None, bool]:
         """Reopen from a fresh snapshot after the incarnation changed under ``open``."""
         if attempt + 1 >= self._REHYDRATE_INCARNATION_ATTEMPTS:
@@ -3427,7 +3441,11 @@ class SessionManager:
             attempt + 1,
             phase,
         )
-        return self.open_with_outcome(ws_id, _incarnation_attempt=attempt + 1)
+        return self.open_with_outcome(
+            ws_id,
+            resurrect_closed=resurrect_closed,
+            _incarnation_attempt=attempt + 1,
+        )
 
     # ------------------------------------------------------------------
     # Internal — owner lease

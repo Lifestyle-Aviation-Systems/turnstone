@@ -1851,8 +1851,9 @@ def test_send_warm_coordinator_never_reads_storage(storage):
 def test_send_does_not_resurrect_closed_coordinator(storage):
     """A deliberately-closed coordinator keeps the 404: send must not
     resurrect it. ``open_with_outcome`` resurrects ``closed`` rows on
-    purpose (the Saved Workstreams restore path) — the send gate peeks
-    the row first and refuses when ``state == 'closed'`` (OTI-6492)."""
+    purpose (the Saved Workstreams restore path) — the send gate passes
+    ``resurrect_closed=False``, which the manager enforces inside the
+    per-id open/close lock (OTI-6492, race closed by OTI-6495)."""
     mgr = _build_mgr(storage)
     closed_id = _seed_closed_coord_with_history(mgr, storage, user_id="user-1", name="closed-send")
     assert mgr.get(closed_id) is None  # close() popped it from memory
@@ -1865,6 +1866,122 @@ def test_send_does_not_resurrect_closed_coordinator(storage):
     assert resp.status_code == 404
     assert resp.json() == {"error": "coordinator not found"}
     # Not resurrected: still out of memory, still closed on disk.
+    assert mgr.get(closed_id) is None
+    assert storage.get_workstream(closed_id)["state"] == "closed"
+
+
+def test_send_rehydrate_passes_resurrect_closed_false(storage, monkeypatch):
+    """The send miss-arm opens with ``resurrect_closed=False`` — the
+    closed-row refusal happens inside the manager's per-id open lock,
+    not as a handler-side peek (OTI-6495). detail/open keep the default
+    (resurrect), so this pins the one caller that must not resurrect."""
+    mgr = _build_mgr(storage)
+    storage.register_workstream(
+        "flag-check-coord",
+        node_id="console",
+        user_id="user-1",
+        kind="coordinator",
+    )
+    calls: list[dict] = []
+    real_open = mgr.open_with_outcome
+
+    def _spy(ws_id, **kwargs):
+        calls.append(kwargs)
+        return real_open(ws_id, **kwargs)
+
+    monkeypatch.setattr(mgr, "open_with_outcome", _spy)
+    client = _make_client(storage, coord_mgr=mgr, registry=_fake_registry())
+    resp = client.post(
+        "/v1/api/workstreams/flag-check-coord/send",
+        json={"message": "hi"},
+        headers=_COORD_HEADERS,
+    )
+    assert resp.status_code == 200, resp.text
+    assert calls and all(c.get("resurrect_closed") is False for c in calls)
+
+    # detail keeps resurrect-on-open: its open must NOT pass the flag.
+    closed_id = _seed_closed_coord_with_history(mgr, storage, user_id="user-1", name="detail-open")
+    calls.clear()
+    resp = client.get(f"/v1/api/workstreams/{closed_id}", headers=_COORD_HEADERS)
+    assert resp.status_code == 200, resp.text
+    assert calls and all("resurrect_closed" not in c for c in calls)
+
+
+def test_open_with_outcome_refuses_closed_row_when_resurrect_closed_false(storage):
+    """Manager-level guarantee (OTI-6495): ``open_with_outcome(...,
+    resurrect_closed=False)`` returns ``(None, False)`` for a
+    deliberately-``closed`` row and leaves it untouched, while the
+    default keeps the Saved-Workstreams restore behaviour. The refusal
+    is made inside the per-id open lock, so no caller-side check-then-
+    act window remains between reading the row and opening it."""
+    mgr = _build_mgr(storage)
+    closed_id = _seed_closed_coord_with_history(mgr, storage, user_id="user-1", name="refuse")
+    assert mgr.get(closed_id) is None  # close() popped it from memory
+
+    ws, loaded = mgr.open_with_outcome(closed_id, resurrect_closed=False)
+    assert ws is None and loaded is False
+    assert mgr.get(closed_id) is None
+    assert storage.get_workstream(closed_id)["state"] == "closed"
+
+    # The default (open/detail's restore path) still resurrects the row.
+    ws2, loaded2 = mgr.open_with_outcome(closed_id)
+    assert ws2 is not None and loaded2 is True
+    assert mgr.get(closed_id) is ws2
+
+
+def test_send_raced_close_does_not_resurrect_closed_coordinator(storage, monkeypatch):
+    """The TOCTOU this ticket fixes (OTI-6495): a close's
+    ``state='closed'`` persist lands *between* the open's in-lane row
+    read and its post-build witness re-read. The old handler-side peek
+    lived in the same window: it read the row before the close's write
+    (not yet ``closed``), passed the check, and then
+    ``open_with_outcome`` resurrected the row once the write landed.
+    With ``resurrect_closed=False`` the manager's post-build witness
+    re-check honours the same refusal, so the send still 404s and the
+    row stays closed. Models the race by stamping the row ``closed``
+    inside the open — after its first row read, before the witness."""
+    mgr = _build_mgr(storage)
+    # A coordinator a previous close left ``closed`` on disk, then a
+    # state write re-opened it (the row's pre-race state): unloaded from
+    # memory and lease-free, so the send must rehydrate it — and a
+    # close's ``closed`` persist landing mid-open must win, not
+    # resurrect. (A bare ``mgr.create`` + manual unload leaves the row's
+    # state ``idle`` only if no close ran; seeding through the real
+    # close keeps the row realistic, then one unfenced write models the
+    # state a still-in-flight session's state-sync had left behind.)
+    closed_id = _seed_closed_coord_with_history(mgr, storage, user_id="user-1", name="raced")
+    storage.update_workstream_state(closed_id, "idle")
+    assert mgr.get(closed_id) is None
+
+    real_snapshot = storage.ensure_workstream_incarnation_snapshot
+    seen_states: list[str | None] = []
+    flipped = False
+
+    def _flipping_snapshot(ws_id, *args, **kwargs):
+        nonlocal flipped
+        row = real_snapshot(ws_id, *args, **kwargs)
+        if row is not None:
+            seen_states.append(row.get("state"))
+        if not flipped and row is not None and row.get("state") != "closed":
+            # Simulate the concurrent close's persist landing inside the
+            # open: the in-lane check already saw the pre-close row, and
+            # now the row reads ``closed`` for the post-build witness.
+            flipped = True
+            storage.update_workstream_state(ws_id, "closed")
+        return row
+
+    monkeypatch.setattr(storage, "ensure_workstream_incarnation_snapshot", _flipping_snapshot)
+    client = _make_client(storage, coord_mgr=mgr, registry=_fake_registry())
+    resp = client.post(
+        f"/v1/api/workstreams/{closed_id}/send",
+        json={"message": "hello?"},
+        headers=_COORD_HEADERS,
+    )
+    # The race engaged: the in-lane read saw the row openable, and the
+    # close's write landed before the open finished.
+    assert flipped and seen_states and seen_states[0] != "closed", seen_states
+    assert resp.status_code == 404, resp.text
+    # Not resurrected: out of memory, and the row's close stands.
     assert mgr.get(closed_id) is None
     assert storage.get_workstream(closed_id)["state"] == "closed"
 

@@ -500,6 +500,11 @@ class SessionEndpointConfig:
       kind opts in (interactive/node sends keep the 404), and a row
       whose persisted ``state`` is ``closed`` keeps the 404 — a
       deliberately-closed session must not be resurrected by a send.
+      The closed refusal rides the open itself
+      (``open_with_outcome(..., resurrect_closed=False)``), which checks
+      the row inside the per-id open/close lock instead of a handler-side
+      peek: a close racing the send cannot slip its state write between a
+      peek and the open (OTI-6495).
       The sibling verbs (cancel/approve/command/rewind/retry/dequeue)
       share the same miss-then-404 shape and deliberately do NOT
       rehydrate yet.
@@ -2537,6 +2542,14 @@ _OPEN_FAILURE_WORDING: dict[str, tuple[str, str, str]] = {
         "ws.detail.rehydrate_failed correlation_id=%s ws_id=%s",
         "rehydrate",
     ),
+    # The send body's own rehydrate arm (``send_rehydrates`` configs):
+    # same mapping as detail, its own log events so a send-driven open
+    # failure is traceable to the send.
+    "send": (
+        "ws.send.factory_misconfig ws_id=%s exc=%r",
+        "ws.send.rehydrate_failed correlation_id=%s ws_id=%s",
+        "rehydrate",
+    ),
 }
 
 
@@ -2544,17 +2557,23 @@ async def _open_or_refusal(
     mgr: SessionManager,
     ws_id: str,
     cfg: SessionEndpointConfig,
-    caller: Literal["open", "detail"],
+    caller: Literal["open", "detail", "send"],
 ) -> tuple[Workstream | None, bool] | JSONResponse:
     """Open ``ws_id`` off the event loop, or return the response its failure maps to.
 
     Shared by the open and detail handlers (``caller`` picks their log events
-    and wording).
+    and wording) and the send body's ``send_rehydrates`` miss-arm. The
+    send arm additionally passes ``resurrect_closed=False``: the closed-row
+    refusal happens inside the manager's per-id open lock, so a close
+    racing the send cannot resurrect the row (the check-then-act window a
+    handler-side state peek left open, OTI-6495).
     """
     misconfig_log, failed_log, verb = _OPEN_FAILURE_WORDING[caller]
     try:
         # Off the event loop: opening builds a session, takes the owner lease
         # and can retire a stopped copy here.
+        if caller == "send":
+            return await asyncio.to_thread(mgr.open_with_outcome, ws_id, resurrect_closed=False)
         return await asyncio.to_thread(mgr.open_with_outcome, ws_id)
     except NodeAffinityError as exc:
         return JSONResponse(exc.as_dict(), status_code=exc.status_code)
@@ -6095,23 +6114,23 @@ def make_send_handler(cfg: SessionEndpointConfig) -> Handler:
             # A ``state == "closed"`` row keeps the 404: ``open_with_outcome``
             # deliberately resurrects closed rows (the Saved Workstreams
             # restore path), but a send must never bring a deliberately-
-            # closed session back live. Peek the row first — off the event
-            # loop; on a failed read stay conservative and 404, matching
-            # the storage-fallback-deny half of the tenant gate.
-            try:
-                state = await asyncio.to_thread(mgr.stored_workstream_state, ws_id)
-            except Exception:
-                log.warning("ws.send.closed_check_failed ws=%s", ws_id[:8], exc_info=True)
-                state = None
-            closed = state == "closed"
-            if not closed:
-                opened = await _open_or_refusal(mgr, ws_id, cfg, "detail")
-                if isinstance(opened, JSONResponse):
-                    # lease 409 / capacity 429 / misconfig 503 /
-                    # correlation-id'd 500 — the same mapping detail uses.
-                    return opened
-                ws, _loaded_now = opened
+            # closed session back live — so the open here passes
+            # ``resurrect_closed=False``, which refuses a closed row
+            # INSIDE the per-id open/close lock the manager holds. The
+            # check and the open decision are one atomic step: a close
+            # persisting its state write while this send is in flight
+            # cannot slip between a handler-side peek and the open and
+            # resurrect the row (the TOCTOU a pre-peek left, OTI-6495).
+            # Failures map exactly as detail's: lease 409, capacity 429,
+            # misconfig 503, correlation-id'd 500.
+            opened = await _open_or_refusal(mgr, ws_id, cfg, "send")
+            if isinstance(opened, JSONResponse):
+                return opened
+            ws, _loaded_now = opened
             if ws is None:
+                # Row missing / wrong kind / tombstoned / deliberately
+                # closed (or refused as closed under the lock): the plain
+                # 404, matching the surface's existence-masking.
                 return JSONResponse({"error": cfg.not_found_label}, status_code=404)
         elif ws is None:
             return JSONResponse({"error": cfg.not_found_label}, status_code=404)
